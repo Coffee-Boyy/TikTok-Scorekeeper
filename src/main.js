@@ -1,6 +1,6 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, session, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell } from "electron";
 import { createServer } from "node:http";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
@@ -11,6 +11,11 @@ import { ShowStore } from "./store.js";
 import { GiftConnection, configureSigningKey } from "./gift-connection.js";
 import { loadEulerApiKey, saveEulerApiKey } from "./euler-key.js";
 import { loadSigningCooldown, saveSigningCooldown, signingIdentity } from "./signing-cooldown.js";
+import { loadRoutingGiftCatalog } from "./routing-catalog.js";
+import { AudienceStudio, liveInteraction, rankCreators, rankViewers, WIDGETS } from "./audience.js";
+import { viewerIdentity } from "./formats.js";
+import { sessionBundle, workbook } from "./reports.js";
+import { RoomSharing } from "./sharing.js";
 import { DEFAULT_SETTINGS, formatRanking, publicSettings, shouldPlayGiftSound, validateEulerApiKeyChange, validateSettingsPatch } from "./settings.js";
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
@@ -19,6 +24,14 @@ const PORT = 17342;
 let window;
 let connection;
 let store;
+let studio;
+let sharing;
+let studioTick;
+let studioFlush;
+let peerTimer;
+let decayTimer;
+let peersRefreshing = false;
+let flushingShutdown = false;
 let connectionStatus = { state: "disconnected", detail: "Not connected" };
 let discoveryWindow;
 let discoveryUsername = "";
@@ -41,9 +54,12 @@ let settings = { ...DEFAULT_SETTINGS };
 let eulerApiKey = "";
 let eulerApiKeyError = "";
 let signingCooldownUntil = 0;
+let routingCatalogRequest;
+let roundTimer;
+let scheduledRoundId;
 const missedGiftIds = new Set();
-const roomCaptureRequests = new Map();
 const overlayClients = new Set();
+const widgetClients = new Map();
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
 if (!hasSingleInstanceLock) {
@@ -102,21 +118,57 @@ async function loadSigningKey() {
   signingCooldownUntil = loadSigningCooldown(signingCooldownPath(), activeSigningIdentity());
 }
 
-function broadcastOverlay() {
-  const payload = JSON.stringify({ type: "snapshot", ...store.snapshot() });
-  for (const client of overlayClients) {
-    if (client.readyState === WebSocket.OPEN) client.send(payload);
+function broadcastOverlay(snapshot) {
+  if (overlayClients.size) {
+    const { widgets, ...score } = snapshot;
+    const payload = JSON.stringify({ type: "snapshot", ...score });
+    for (const client of overlayClients) {
+      if (client.readyState === WebSocket.OPEN) client.send(payload);
+    }
+  }
+  for (const [client, config] of widgetClients) {
+    if (client.readyState === WebSocket.OPEN) sendWidgetSnapshot(client, config, snapshot);
   }
 }
 
+function sendWidgetSnapshot(client, config, snapshot) {
+  const hostUsername = snapshot.show.hostUsername;
+  const widget = hostUsername.toLowerCase() === config.room.toLowerCase() && snapshot.widgets.find(item => item.id === config.id);
+  const payload = JSON.stringify({ show: { hostUsername }, widgets: widget ? [widget] : [] });
+  if (config.last !== payload) {
+    config.last = payload;
+    client.send(payload);
+  }
+}
+
+function scheduleRoundEnd() {
+  const round = store.activeRound;
+  if (round?.id === scheduledRoundId) return;
+  clearTimeout(roundTimer);
+  scheduledRoundId = round?.id;
+  if (!round || round.format?.holdAtZero) return;
+  roundTimer = setTimeout(() => {
+    if (Date.now() < Date.parse(round.deadlineAt)) {
+      scheduledRoundId = undefined;
+      scheduleRoundEnd();
+      return;
+    }
+    void store.endRound(round.id).catch(error => console.error("Could not save round end", error.message)).then(sendState);
+  }, Math.max(0, Date.parse(round.deadlineAt) - Date.now()));
+}
+
 function sendState() {
-  const snapshot = store.snapshot();
+  scheduleRoundEnd();
+  const snapshot = broadcastSnapshot();
   const currentGiftIds = new Set(snapshot.show.gifts.map(gift => gift.id));
   for (const id of missedGiftIds) if (!currentGiftIds.has(id)) missedGiftIds.delete(id);
   const payload = {
     ...snapshot,
+    widgetTypes: WIDGETS,
+    widgets: snapshot.widgets.map(({ picture, frame, ...widget }) => widget),
     connection: connectionStatus,
     discovery: discoveryStatus,
+    sharing: sharing.snapshot(),
     missedGiftIds: [...missedGiftIds],
     settings: {
       ...publicSettings(settings),
@@ -125,9 +177,35 @@ function sendState() {
     },
     overlayUrl: `http://127.0.0.1:${PORT}/overlay`
   };
-  window?.webContents.send("state:changed", payload);
-  broadcastOverlay();
+  if (window && !window.isDestroyed()) window.webContents.send("state:changed", payload);
+  broadcastOverlay(snapshot);
   return payload;
+}
+
+function studioRoom() {
+  return studio.room(store.show.hostUsername, store.show.streamSessionId);
+}
+
+function broadcastSnapshot() {
+  const snapshot = store.snapshot();
+  return { ...snapshot, widgets: studio.snapshot(studioRoom(), snapshot, sharing.peers.filter(peer => peer.status === "Connected")) };
+}
+
+function flushStudio() {
+  clearTimeout(studioFlush);
+  studioFlush = undefined;
+  return Promise.all([studio.save(), store.persist()]);
+}
+
+function recordInteraction(event) {
+  const room = studioRoom();
+  if (!studio.record(room, event)) return;
+  const voted = store.addRoundInteraction(event);
+  if (event.type === "chat" && !voted && !room.widgets.some(item =>
+    (["poll", "checkin"].includes(item.type) || item.type === "printer" && item.printerEvents?.includes("chat")) &&
+    item.run.startedAt && !item.run.endedAt)) return;
+  studioTick ??= setTimeout(() => { studioTick = undefined; sendState(); }, 200);
+  studioFlush ??= setTimeout(() => void flushStudio().catch(error => console.error("Could not save live activity", error.message)), 3500);
 }
 
 function setDiscoveryStatus(state, detail) {
@@ -162,7 +240,8 @@ async function mergeLinkEvent(raw, eventName) {
   setDiscoveryStatus("live", `${eventName}: ${users.length} linked user${users.length === 1 ? "" : "s"} · ${result.added} added`);
 }
 
-async function ingestGift(rawGift) {
+async function ingestGift(rawGift, receivedAt) {
+  const showId = store.show.id;
   const safeRaw = jsonSafe(rawGift);
   const recipient = extractRecipient(safeRaw);
   if ((recipient.userId && recipient.userId !== "0") || recipient.name) {
@@ -172,10 +251,19 @@ async function ingestGift(rawGift) {
       source: "gift-recipient"
     }]);
   }
-  const normalized = normalizeGift(safeRaw, store.show.participants);
+  if (store.show.id !== showId) return;
+  const normalized = normalizeGift(safeRaw, store.show.participants, receivedAt);
   const alreadyCompleted = normalized.sourceMessageId && store.show.gifts.some(event =>
     event.sourceMessageId === normalized.sourceMessageId && event.scoreable);
   await store.recordGift(normalized, safeRaw);
+  if (store.show.id !== showId) return;
+  const viewer = viewerIdentity(normalized.sender);
+  if (normalized.scoreable && !alreadyCompleted && viewer.key) {
+    recordInteraction({
+      id: normalized.sourceMessageId || normalized.id, type: "gift", at: Date.parse(normalized.receivedAt), viewer,
+      text: normalized.gift.name, count: normalized.gift.repeatCount, points: normalized.gift.totalValue
+    });
+  }
   if (!window?.isVisible() || !window.isFocused()) missedGiftIds.add(normalized.id);
   if (shouldPlayGiftSound(normalized, settings, alreadyCompleted)) {
     window?.webContents.send("gift:sound", settings.giftSound);
@@ -191,11 +279,17 @@ const giftListener = new GiftConnection({
   onStatus: (state, detail) => setStatus(state, detail),
   onRoom: (roomId, username) => store.beginStreamSession({ roomId, hostUsername: username }),
   onGift: ingestGift,
+  onInteraction: (type, message, at) => {
+    const event = liveInteraction(type, message, at);
+    if (event) recordInteraction(event);
+  },
   onLink: data => mergeLinkEvent(data, "Live guest update"),
   onLinkError: () => setDiscoveryStatus("error", "A live guest update failed. Existing guests remain; use Refresh guests to reconcile the roster."),
   onRecovered: () => refreshGuestRoster(discoveryAttempt),
   onFatal: () => {
     connection = undefined;
+    if (store.activeRound) void store.endRound(store.activeRound.id).catch(error => console.error("Could not save round end", error.message)).then(sendState);
+    else if (store.show.readyLineup) void store.setRoundReady(store.show.id, false).catch(error => console.error("Could not clear the ready lineup", error.message)).then(sendState);
     discoveryAttempt++;
     if (!discoveryHadSnapshot) setDiscoveryStatus("error", "Guest discovery stopped. Resolve the gift connection error, then connect again.");
     closeReceiverAfterRoster();
@@ -221,7 +315,7 @@ function parseRoomBody(body) {
   return JSON.parse(safeBody);
 }
 
-async function applyRoomBody(body) {
+async function applyRoomBody(body, attempt) {
   if (!body) throw new Error("TikTok returned an empty room response");
   const payload = parseRoomBody(body);
   const room = payload?.data?.data || payload?.data || payload?.room;
@@ -230,12 +324,12 @@ async function applyRoomBody(body) {
   }
   const roomId = String(room.id_str || room.id || room.room_id || room.roomId || "");
   await store.beginStreamSession({ roomId, hostUsername: discoveryUsername });
+  if (attempt !== discoveryAttempt || discoveryHadSnapshot) return;
   const roster = extractRoomRoster(payload, discoveryUsername);
   if (roster.guests.length) {
     await mergeRoster(roster, "Authenticated room snapshot");
+    if (attempt !== discoveryAttempt) return;
     discoveryHadSnapshot = true;
-    clearTimeout(discoveryAttentionTimer);
-    clearTimeout(discoveryRetryTimer);
     closeReceiverAfterRoster();
   }
   discoveryLastError = "";
@@ -276,46 +370,51 @@ async function refreshGuestRoster(attempt) {
   }
 }
 
-function installRoomCapture() {
-  const receiverSession = session.fromPartition("persist:tiktok-scorekeeper-auth");
-  const filter = { urls: ["https://webcast.us.tiktok.com/webcast/room/enter/*"] };
-  receiverSession.webRequest.onBeforeRequest(filter, (details, callback) => {
-    roomCaptureRequests.set(details.id, {
-      url: details.url,
-      method: details.method,
-      body: Buffer.concat((details.uploadData || []).filter(item => item.bytes).map(item => item.bytes)),
-      attempt: discoveryAttempt
-    });
-    callback({});
-  });
-  receiverSession.webRequest.onBeforeSendHeaders(filter, (details, callback) => {
-    const request = roomCaptureRequests.get(details.id);
-    if (request) request.headers = details.requestHeaders;
-    callback({ requestHeaders: details.requestHeaders });
-  });
-  const finish = details => {
-    const request = roomCaptureRequests.get(details.id);
-    if (!request) return;
-    roomCaptureRequests.delete(details.id);
-    if (request.attempt !== discoveryAttempt || details.statusCode !== 200 || details.error && details.error !== "net::OK") return;
-    void (async () => {
-      const cookies = await receiverSession.cookies.get({ url: request.url });
-      const headers = Object.fromEntries(Object.entries(request.headers || {}).filter(([name]) =>
-        !/^(host|content-length|cookie|sec-fetch-)/i.test(name)));
-      headers.Cookie = cookies.map(cookie => `${cookie.name}=${cookie.value}`).join("; ");
-      const response = await fetch(request.url, {
-        method: request.method,
-        headers,
-        body: request.body,
-        signal: AbortSignal.timeout(15_000)
-      });
-      const body = await response.text();
-      if (request.attempt !== discoveryAttempt || !response.ok || !body) return;
-      await applyRoomBody(body);
-    })().catch(error => { discoveryLastError = error.message; console.error("room capture error", error.message); });
+function installRoomCapture(contents) {
+  const capture = contents.debugger;
+  const requests = new Map();
+  const roomEnterUrl = "https://webcast.us.tiktok.com/webcast/room/enter/";
+  const reportError = (error, attempt) => {
+    if (attempt !== discoveryAttempt || discoveryHadSnapshot) return;
+    discoveryLastError = error.message;
+    console.error("Room capture error", error.message);
   };
-  receiverSession.webRequest.onCompleted(filter, finish);
-  receiverSession.webRequest.onErrorOccurred(filter, finish);
+
+  try {
+    capture.attach();
+  } catch (error) {
+    reportError(error, discoveryAttempt);
+    return;
+  }
+  capture.on("detach", () => requests.clear());
+  capture.on("message", (_event, method, { requestId, request, response }) => {
+    if (method === "Network.requestWillBeSent") {
+      if (request.url.split("?", 1)[0] === roomEnterUrl) requests.set(requestId, discoveryAttempt);
+      else requests.delete(requestId);
+      return;
+    }
+    const attempt = requests.get(requestId);
+    if (attempt === undefined) return;
+    if (method === "Network.loadingFailed" || (method === "Network.responseReceived" && response.status !== 200)) {
+      requests.delete(requestId);
+      return;
+    }
+    if (method !== "Network.loadingFinished") return;
+    requests.delete(requestId);
+    if (attempt !== discoveryAttempt || discoveryHadSnapshot) return;
+
+    // Read the response received by Chromium. Replaying the signed room request can lose the roster.
+    void capture.sendCommand("Network.getResponseBody", { requestId }).then(({ body, base64Encoded }) => {
+      if (attempt !== discoveryAttempt || discoveryHadSnapshot) return;
+      return applyRoomBody(base64Encoded ? Buffer.from(body, "base64").toString("utf8") : body, attempt);
+    }).catch(error => reportError(error, attempt));
+  });
+  const attempt = discoveryAttempt;
+  void capture.sendCommand("Network.enable", {
+    maxTotalBufferSize: 16 * 1024 * 1024,
+    maxResourceBufferSize: 2 * 1024 * 1024,
+    maxPostDataSize: 0
+  }).catch(error => reportError(error, attempt));
 }
 
 async function capturePageBootstrap() {
@@ -530,7 +629,6 @@ async function discoverGuests(username) {
   discoveryLoginRequested = false;
   discoveryLastError = "";
   discoveryRetryCount = 0;
-  roomCaptureRequests.clear();
   clearInterval(rosterRefreshTimer);
   clearInterval(playbackHandoffTimer);
   clearTimeout(discoveryAttentionTimer);
@@ -556,6 +654,7 @@ async function discoverGuests(username) {
       }
     });
     discoveryWindow.removeMenu();
+    installRoomCapture(discoveryWindow.webContents);
     discoveryWindow.webContents.setAudioMuted(true);
     discoveryWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     discoveryWindow.on("closed", () => {
@@ -590,8 +689,18 @@ function setStatus(state, detail) {
   sendState();
 }
 
+function liveUsername(input) {
+  const value = String(input || "").trim();
+  if (/^https?:\/\//i.test(value)) {
+    const url = new URL(value);
+    if (!/^(?:www\.|m\.)?tiktok\.com$/i.test(url.hostname)) throw new Error("Paste a TikTok LIVE URL.");
+    return url.pathname.match(/^\/@([^/]+)\/live\/?$/i)?.[1] || "";
+  }
+  return value.replace(/^@/, "");
+}
+
 async function connect(username) {
-  const cleanUsername = String(username || "").trim().replace(/^@/, "");
+  const cleanUsername = liveUsername(username);
   if (!/^[A-Za-z0-9._]{2,32}$/.test(cleanUsername)) throw new Error("Enter a valid TikTok username.");
 
   giftListener.stop();
@@ -605,27 +714,47 @@ async function connect(username) {
 }
 
 async function startOverlayServer() {
-  const overlayHtml = await readFile(path.join(directory, "overlay.html"));
+  const html = "text/html; charset=utf-8";
+  const js = "text/javascript; charset=utf-8";
+  const assets = new Map(await Promise.all([
+    ["/overlay", "overlay.html", html],
+    ["/widget", "widget.html", html],
+    ["/widget.css", "widget.css", "text/css; charset=utf-8"],
+    ["/widget.js", "widget.js", js],
+    ["/widget-graphics.js", "widget-graphics.js", js],
+    ["/widget-supplements.js", "widget-supplements.js", js],
+    ["/widget-supplements.css", "widget-supplements.css", "text/css; charset=utf-8"]
+  ].map(async ([route, filename, type]) => [route, { type, content: await readFile(path.join(directory, filename)) }])));
   const server = createServer((request, response) => {
     const url = new URL(request.url, `http://127.0.0.1:${PORT}`);
-    if (url.pathname !== "/overlay") {
+    const asset = assets.get(url.pathname);
+    if (!asset) {
       response.writeHead(404).end();
       return;
     }
+    const scripts = url.pathname === "/overlay" ? "'unsafe-inline'" : "'self'";
     response.writeHead(200, {
-      "Content-Type": "text/html; charset=utf-8",
+      "Content-Type": asset.type,
       "Cache-Control": "no-store",
-      "Content-Security-Policy": `default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src ws://127.0.0.1:${PORT}`
+      "Content-Security-Policy": `default-src 'self'; script-src ${scripts}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ws://127.0.0.1:${PORT}`
     });
-    response.end(overlayHtml);
+    response.end(asset.content);
   });
   const webSockets = new WebSocketServer({ noServer: true });
   server.on("upgrade", (request, socket, head) => {
     const url = new URL(request.url, `http://127.0.0.1:${PORT}`);
     if (url.pathname !== "/events") return socket.destroy();
-    webSockets.handleUpgrade(request, socket, head, client => webSockets.emit("connection", client));
+    webSockets.handleUpgrade(request, socket, head, client => webSockets.emit("connection", client, request));
   });
-  webSockets.on("connection", client => {
+  webSockets.on("connection", (client, request) => {
+    const params = new URL(request.url, "http://127.0.0.1:" + PORT).searchParams;
+    if (params.has("widget")) {
+      const config = { id: params.get("widget"), room: params.get("room") || "" };
+      widgetClients.set(client, config);
+      client.on("close", () => widgetClients.delete(client));
+      sendWidgetSnapshot(client, config, broadcastSnapshot());
+      return;
+    }
     overlayClients.add(client);
     client.send(JSON.stringify({ type: "snapshot", ...store.snapshot() }));
     client.on("close", () => overlayClients.delete(client));
@@ -638,10 +767,157 @@ async function startOverlayServer() {
 
 function registerIpc() {
   ipcMain.handle("app:state", event => { assertTrusted(event); return sendState(); });
+  ipcMain.handle("routing:gift-catalog", event => {
+    assertTrusted(event);
+    routingCatalogRequest ??= loadRoutingGiftCatalog(path.join(app.getPath("userData"), "routing-gifts.json"), app.getLocaleCountryCode())
+      .finally(() => { routingCatalogRequest = undefined; });
+    return routingCatalogRequest;
+  });
   ipcMain.handle("gift:assign", async (event, giftId, participantId) => { assertTrusted(event); await store.assignGift(giftId, participantId); return sendState(); });
   ipcMain.handle("gift:assign-many", async (event, giftIds, participantId) => { assertTrusted(event); await store.assignGifts(giftIds, participantId); return sendState(); });
   ipcMain.handle("gift:clear-missed", event => { assertTrusted(event); missedGiftIds.clear(); return sendState(); });
   ipcMain.handle("show:reset-scores", async event => { assertTrusted(event); await store.resetScores(); missedGiftIds.clear(); return sendState(); });
+  ipcMain.handle("round:start", async (event, showId, seconds, stageIds) => {
+    assertTrusted(event);
+    if (connectionStatus.state !== "connected") throw new Error("Connect to a live room before starting a round.");
+    await store.startRound(showId, seconds, Date.now(), "", stageIds);
+    return sendState();
+  });
+  ipcMain.handle("round:end", async (event, roundId) => {
+    assertTrusted(event);
+    await store.endRound(roundId);
+    return sendState();
+  });
+  ipcMain.handle("studio:extension", async (event, showId, phase) => {
+    assertTrusted(event);
+    if (connectionStatus.state !== "connected") throw new Error("Connect to a live room first.");
+    await store.startRound(showId, 1, Date.now(), phase);
+    return sendState();
+  });
+  ipcMain.handle("studio:ready", async (event, showId, ready, stageIds) => {
+    assertTrusted(event);
+    if (ready && connectionStatus.state !== "connected") throw new Error("Connect to a live room first.");
+    await store.setRoundReady(showId, Boolean(ready), stageIds);
+    return sendState();
+  });
+  ipcMain.handle("studio:format", async (event, showId, values) => {
+    assertTrusted(event);
+    await store.setFormat(showId, values);
+    return sendState();
+  });
+  ipcMain.handle("studio:bind-viewer", async (event, giftId, guestId, scope) => {
+    assertTrusted(event);
+    await store.bindViewer(giftId, guestId, scope);
+    return sendState();
+  });
+  ipcMain.handle("studio:widget", async (event, showId, values) => {
+    assertTrusted(event);
+    store.requireCurrentShow(showId);
+    await studio.configure(studioRoom(), values);
+    return sendState();
+  });
+  ipcMain.handle("studio:widget-action", async (event, showId, id, action, adjustment) => {
+    assertTrusted(event);
+    store.requireCurrentShow(showId);
+    await studio.control(studioRoom(), id, action, Date.now(), adjustment);
+    return sendState();
+  });
+  ipcMain.handle("studio:widget-url", (event, id, preview) => {
+    assertTrusted(event);
+    if (!studioRoom().widgets.some(widget => widget.id === id)) throw new Error("Widget not found in this room.");
+    const url = "http://127.0.0.1:" + PORT + "/widget?id=" + id + "&room=" + encodeURIComponent(store.show.hostUsername);
+    if (preview) {
+      const previewWindow = new BrowserWindow({ parent: window, width: 640, height: 660, autoHideMenuBar: true, webPreferences: { sandbox: true, contextIsolation: true } });
+      previewWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+      previewWindow.webContents.on("will-navigate", navigation => navigation.preventDefault());
+      void previewWindow.loadURL(url + "&preview=1").catch(() => previewWindow.close());
+    } else clipboard.writeText(url);
+    return url;
+  });
+  ipcMain.handle("studio:widget-export", async (event, id) => {
+    assertTrusted(event);
+    const widget = broadcastSnapshot().widgets.find(item => item.id === id);
+    if (!widget) throw new Error("Widget not found in this room.");
+    const rows = ["raffle", "wheel"].includes(widget.type)
+      ? [["Time UTC", "Result"], ...widget.history.flatMap(record => record.result.map(name => [new Date(record.at).toISOString(), name]))]
+      : [["Name", "Points"], ...widget.rows.map(row => [row.name, row.points])];
+    const result = await dialog.showSaveDialog(window, { defaultPath: widget.type + "-results.csv", filters: [{ name: "CSV", extensions: ["csv"] }] });
+    if (result.canceled || !result.filePath) return null;
+    const quote = value => {
+      const text = String(value);
+      return '"' + (/^[=+\-@\t\r]/.test(text) && typeof value === "string" ? "'" : "") + text.replaceAll('"', '""') + '"';
+    };
+    await writeFile(result.filePath, rows.map(row => row.map(quote).join(",")).join("\r\n"), "utf8");
+    return result.filePath;
+  });
+  ipcMain.handle("studio:reports", event => { assertTrusted(event); return store.historyList(); });
+  ipcMain.handle("studio:report", (event, id, method) => { assertTrusted(event); return store.report(id, method); });
+  ipcMain.handle("studio:report-action", (event, id, action, method) => { assertTrusted(event); return store.changeReport(id, action, method); });
+  ipcMain.handle("studio:workbook", async (event, id) => {
+    assertTrusted(event);
+    const report = await store.report(id);
+    const filename = (report.host || "scorekeeper").replace(/[^\w.-]/g, "") + "-session.xlsx";
+    const result = await dialog.showSaveDialog(window, { defaultPath: filename, filters: [{ name: "Excel workbook", extensions: ["xlsx"] }] });
+    if (result.canceled || !result.filePath) return null;
+    await writeFile(result.filePath, workbook(report));
+    return result.filePath;
+  });
+  ipcMain.handle("studio:report-bundle", async (event, id) => {
+    assertTrusted(event);
+    if (id) {
+      const show = await store.reportShow(id);
+      const result = await dialog.showSaveDialog(window, { defaultPath: (show.hostUsername || "scorekeeper") + "-session.json", filters: [{ name: "Scorekeeper session", extensions: ["json"] }] });
+      if (result.canceled || !result.filePath) return null;
+      await writeFile(result.filePath, JSON.stringify(sessionBundle(show, sharing.name)), "utf8");
+      return result.filePath;
+    }
+    const result = await dialog.showOpenDialog(window, { properties: ["openFile"], filters: [{ name: "Scorekeeper session", extensions: ["json"] }] });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const file = result.filePaths[0];
+    if ((await stat(file)).size > 40 * 1024 * 1024) throw new Error("This session bundle is too large.");
+    const payload = JSON.parse(await readFile(file, "utf8"));
+    return store.history.importBundle(payload, store.show.id);
+  });
+  ipcMain.handle("studio:sharing", async (event, action, values = {}) => {
+    assertTrusted(event);
+    if (action === "start") await sharing.start(values.address, values.name, values.port);
+    else if (action === "stop") sharing.stop();
+    else if (action === "invite") {
+      const allowed = (await store.historyList()).some(item => item.host?.toLowerCase() === values.room?.toLowerCase());
+      if (!allowed) throw new Error("Choose a room with an existing session.");
+      clipboard.writeText(await sharing.invite(values.room, values.name, values.scope));
+    } else if (action === "revoke") await sharing.revoke(values.id);
+    else if (action === "join") await sharing.addPeer(values.url, values.color);
+    else if (action === "color") sharing.setPeerColor(values.id, values.color);
+    else if (action === "leave") sharing.removePeer(values.id);
+    else throw new Error("Unknown sharing action.");
+    return sendState();
+  });
+  ipcMain.handle("preset:add-guest", async (event, showId, username) => {
+    assertTrusted(event);
+    await store.addRoomGuest(showId, username);
+    return sendState();
+  });
+  ipcMain.handle("preset:save", async (event, showId, name, guestIds) => {
+    assertTrusted(event);
+    await store.saveRoomPreset(showId, name, guestIds);
+    return sendState();
+  });
+  ipcMain.handle("preset:apply", async (event, showId, presetId) => {
+    assertTrusted(event);
+    await store.applyRoomPreset(showId, presetId);
+    return sendState();
+  });
+  ipcMain.handle("preset:delete", async (event, showId, presetId) => {
+    assertTrusted(event);
+    await store.deleteRoomPreset(showId, presetId);
+    return sendState();
+  });
+  ipcMain.handle("preset:hide-recent", async (event, username) => {
+    assertTrusted(event);
+    await store.hideRecentRoom(username);
+    return sendState();
+  });
   ipcMain.handle("help:euler-key", event => { assertTrusted(event); return shell.openExternal("https://www.eulerstream.com/docs/api/quickstart"); });
   ipcMain.handle("help:euler-pricing", event => { assertTrusted(event); return shell.openExternal("https://www.eulerstream.com/pricing"); });
   ipcMain.handle("dancer:set", async (event, participantId) => { assertTrusted(event); await store.setActiveDancer(participantId); return sendState(); });
@@ -657,7 +933,10 @@ function registerIpc() {
     return sendState();
   });
   ipcMain.handle("stream:connect", async (event, username) => { assertTrusted(event); return connect(username); });
-  ipcMain.handle("stream:discover", async (event, username) => { assertTrusted(event); return discoverGuests(username); });
+  ipcMain.handle("stream:discover", async (event, username) => {
+    assertTrusted(event);
+    return discoverGuests(connection?.username ?? liveUsername(username));
+  });
   ipcMain.handle("stream:disconnect", async event => {
     assertTrusted(event);
     connection = undefined;
@@ -675,6 +954,8 @@ function registerIpc() {
       discoveryWindow.close();
     }
     setStatus("disconnected", "Disconnected");
+    if (store.activeRound) await store.endRound(store.activeRound.id);
+    else if (store.show.readyLineup) await store.setRoundReady(store.show.id, false);
     return sendState();
   });
   ipcMain.handle("settings:autoconnect", async event => {
@@ -707,9 +988,10 @@ function registerIpc() {
     assertTrusted(event);
     return formatRanking(store.snapshot().scores, { ...settings, ...validateSettingsPatch(patch) });
   });
-  ipcMain.handle("ranking:copy", event => {
+  ipcMain.handle("ranking:copy", (event, roundId) => {
     assertTrusted(event);
-    const scores = store.snapshot().scores;
+    const snapshot = store.snapshot();
+    const scores = typeof roundId === "string" && Object.hasOwn(snapshot.roundScores, roundId) ? snapshot.roundScores[roundId] : snapshot.scores;
     if (!scores.some(score => score.participant?.role === "guest")) throw new Error("No guests to include in the ranking yet.");
     const comment = formatRanking(scores, settings);
     clipboard.writeText(comment);
@@ -764,10 +1046,28 @@ app.whenReady().then(async () => {
   await loadSigningKey();
   store = new ShowStore(path.join(app.getPath("userData"), "shows"));
   await store.initialize();
+  studio = new AudienceStudio(path.join(app.getPath("userData"), "audience-widgets.json"));
+  sharing = new RoomSharing(path.join(app.getPath("userData"), "room-sharing.json"), await readFile(path.join(directory, "shared.html")),
+    room => room.toLowerCase() === store.show.hostUsername.toLowerCase()
+      ? { rows: rankCreators(store.snapshot().scores), viewers: rankViewers(store.show.gifts).slice(0, 200) }
+      : { rows: [], viewers: [] },
+    async room => (await store.historyList()).filter(item => !item.excluded && item.host?.toLowerCase() === room.toLowerCase())
+      .map(({ title, startedAt, count, total, unassigned, creators, modes }) => ({ title, startedAt, count, total, unassigned, creators, modes }))
+  );
+  await Promise.all([studio.initialize(), sharing.initialize()]);
   await startOverlayServer();
     registerIpc();
     createWindow();
-    installRoomCapture();
+    scheduleRoundEnd();
+    peerTimer = setInterval(() => {
+      if (peersRefreshing || !sharing.peers.length) return;
+      peersRefreshing = true;
+      void sharing.refreshPeers().then(sendState).catch(error => console.error("Could not update shared rankings", error.message))
+        .finally(() => { peersRefreshing = false; });
+    }, 3000);
+    decayTimer = setInterval(() => {
+      if (store.activeRound?.format?.decaySeconds) sendState();
+    }, 1000);
     if (settings.autoConnect && settings.lastUsername) {
     setTimeout(() => connect(settings.lastUsername).catch(() => {}), 800);
   }
@@ -778,9 +1078,21 @@ app.whenReady().then(async () => {
   });
 }
 
-app.on("before-quit", () => {
+app.on("before-quit", event => {
+  if (studioFlush && !flushingShutdown) {
+    event.preventDefault();
+    flushingShutdown = true;
+    giftListener.stop();
+    void flushStudio().catch(error => console.error("Could not save live activity", error.message)).finally(() => app.quit());
+    return;
+  }
   discoveryClosingIntentionally = true;
   giftListener.stop();
+  clearTimeout(roundTimer);
+  clearTimeout(studioTick);
+  clearInterval(peerTimer);
+  clearInterval(decayTimer);
+  sharing?.stop();
   clearTimeout(discoveryAttentionTimer);
   clearTimeout(discoveryRetryTimer);
   clearInterval(rosterRefreshTimer);

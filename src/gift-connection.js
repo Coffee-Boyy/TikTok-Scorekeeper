@@ -29,7 +29,7 @@ export function connectionFailure(error) {
 }
 
 export class GiftConnection {
-  constructor({ onStatus, onRoom, onGift, onLink, onLinkError, onFatal, onRecovered, onRateLimit = () => {}, onConnected = () => {}, getCooldownUntil = () => 0, shouldReconnect = () => true, createClient = username => new TikTokLiveConnection(username, {
+  constructor({ onStatus, onRoom, onGift, onInteraction = () => {}, onLink, onLinkError, onFatal, onRecovered, onRateLimit = () => {}, onConnected = () => {}, getCooldownUntil = () => 0, shouldReconnect = () => true, createClient = username => new TikTokLiveConnection(username, {
     processInitialData: false,
     fetchRoomInfoOnConnect: false,
     authenticateWs: false
@@ -37,6 +37,7 @@ export class GiftConnection {
     this.onStatus = onStatus;
     this.onRoom = onRoom;
     this.onGift = onGift;
+    this.onInteraction = onInteraction;
     this.onLink = onLink;
     this.onLinkError = onLinkError;
     this.onFatal = onFatal;
@@ -128,8 +129,8 @@ export class GiftConnection {
     let ready = false;
     const pendingGifts = [];
     let giftQueue = Promise.resolve();
-    const enqueueGift = gift => {
-      giftQueue = giftQueue.then(() => this.isCurrent(client, generation) ? this.onGift(gift) : undefined)
+    const enqueueGift = ({ gift, receivedAt }) => {
+      giftQueue = giftQueue.then(() => this.isCurrent(client, generation) ? this.onGift(gift, receivedAt) : undefined)
         .catch(error => {
           if (!this.isCurrent(client, generation)) return;
           console.error("Could not save TikTok gift", error);
@@ -138,9 +139,15 @@ export class GiftConnection {
     };
     client.on("gift", gift => {
       if (!this.isCurrent(client, generation)) return;
-      if (ready) enqueueGift(gift);
-      else pendingGifts.push(gift);
+      const received = { gift, receivedAt: new Date() };
+      if (ready) enqueueGift(received);
+      else pendingGifts.push(received);
     });
+    for (const type of ["chat", "like", "follow", "share"]) {
+      client.on(type, message => {
+        if (ready && this.isCurrent(client, generation)) this.onInteraction(type, message, Date.now());
+      });
+    }
     client.on("decodedData", (_event, decoded) => {
       if (!this.isCurrent(client, generation) || !/Link|Battle|Group/i.test(decoded?.type || "")) return;
       void Promise.resolve().then(() => this.onLink(decoded.data)).catch(error => {

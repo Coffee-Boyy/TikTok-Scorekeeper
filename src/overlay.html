@@ -6,30 +6,210 @@
   <style>
     * { box-sizing: border-box; }
     html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; color: white; font-family: Inter, system-ui, sans-serif; }
-    #board { position: fixed; top: 28px; right: 28px; width: 360px; display: grid; gap: 8px; }
+    #board { position: fixed; top: min(6vw, 28px); right: min(6vw, 28px); width: min(360px, 88vw); display: grid; gap: 8px; }
+    .round { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 14px; border: 1px solid #d9d5ff32; border-radius: 12px; background: linear-gradient(116deg, #181d33, #151423); font-weight: 800; }
+    .round span { color: #25f4ee; font-variant-numeric: tabular-nums; }
+    .round[hidden] { display: none; }
+    #format-overlay { display: grid; gap: 7px; }
+    .mode-tag { border: 1px solid #52616f; border-radius: 9px; background: rgba(12,15,22,.92); padding: 9px 12px; font-size: 13px; font-weight: 750; }
+    .battle-panel, .target-panel { display: grid; gap: 9px; padding: 10px 13px; border: 1px solid #b5a6ff37; border-radius: 12px; background: linear-gradient(118deg, #1c2136, #171426); }
+    .battle-counts, .target-counts { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .battle-side { display: grid; color: var(--side); font-size: 15px; min-width: 0; }
+    .battle-side:last-of-type { text-align: right; }
+    .battle-side small, .subline { color: #cbc6e2; font-size: 10px; font-weight: 600; }
+    .battle-bar { display: flex; gap: 2px; min-height: 8px; border-radius: 9px; overflow: hidden; background: #080b19; }
+    .battle-bar i { min-width: 0; transition: flex-grow .2s ease; background: linear-gradient(150deg, var(--bar), #ffffffaf); }
+    .target-panel strong { color: #8afbe0; }
+    .target-panel .battle-bar i { background: linear-gradient(102deg, #6762dc, #66ffd5); }
+    .target-panel[data-reached="true"] { border-color: #73ffd789; }
+    .streak-score { border-radius: 100px; background: #ffc8871e; color: #ffdaae; padding: 3px 7px; text-align: center; white-space: nowrap; font-weight: 750; font-size: 11px; }
+    .sticker-grid { display: grid !important; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .sticker-grid .row { grid-template-columns: 1fr auto; }
+    .sticker-grid .rank { display: none; }
+    .leader { border-color: #ffc990; }
     .row { display: grid; grid-template-columns: 35px 1fr auto; align-items: center; gap: 10px; padding: 12px 14px; border: 1px solid rgba(255,255,255,.12); border-radius: 9px; background: rgba(12,15,22,.88); box-shadow: 0 9px 30px rgba(0,0,0,.24); }
     .rank { color: #25f4ee; font-weight: 900; }
     .name { font-weight: 800; }
     .handle { display: block; margin-top: 2px; color: #aab1c1; font-size: 11px; font-weight: 500; }
+    .initials { display: grid; place-items: center; width: 30px; aspect-ratio: 1; border: 1px solid color-mix(in srgb,var(--side),transparent 56%); border-radius: 50%; color: var(--side); background: color-mix(in srgb,var(--side) 13%, #151728); font-size: 10px; letter-spacing: .03em; }
+    .gift-label { display: inline-block; margin-top: 4px; padding: 1px 5px; border-radius: 4px; background: #30435a; color: #f3f7ff; font-size: 10px; }
+    #vote-bubbles { display: flex; flex-wrap: wrap; gap: 6px; }
+    #vote-bubbles:empty { display: none; }
+    .vote-bubble { display: inline-flex; gap: 6px; align-items: center; border: 1px solid #ffe0a971; border-radius: 20px; padding: 5px 9px; color: #ffedc9; background: #302234; font-size: 13px; font-weight: 700; animation: vote-rise 220ms ease-out both; }
+    .vote-bubble b { color: #ffd183; font-variant-numeric: tabular-nums; }
+    @keyframes vote-rise { from { transform: translateY(6px); opacity: .3; } to { transform: translateY(0); opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { .vote-bubble { animation: none; } }
     .points { text-align: right; color: #25f4ee; font-size: 21px; font-weight: 900; }
     .points small { display: block; color: #aab1c1; font-size: 9px; letter-spacing: .09em; text-transform: uppercase; }
+    @media (prefers-reduced-motion: reduce) { .battle-bar i { transition: none; } }
   </style>
 </head>
 <body>
-  <div id="board"></div>
+  <div id="board">
+    <div id="round" class="round" hidden><strong></strong><span></span></div>
+    <div id="format-overlay" style="display: contents"></div>
+    <div id="vote-bubbles"></div>
+    <div id="rankings" style="display: contents"></div>
+  </div>
   <script>
-    const board = document.querySelector("#board");
+    const rankings = document.querySelector("#rankings");
+    const roundHeader = document.querySelector("#round");
+    const formatOverlay = document.querySelector("#format-overlay");
+    const voteBubbles = document.querySelector("#vote-bubbles");
+    const modeNames = { sticker: "Sticker Dance", teams: "Team Sticker Dance", duel: "Duel Dance", multi: "Multi PK", freedom: "Freedom", solo: "Solo Stage" };
+    const accentColors = ["#25f4ee", "#ff5b91", "#a28aff", "#ffc266", "#7ee686"];
+    let activeRound;
+    let payloadState;
+    let revealUntil = 0;
+    let previousVotes = {};
+    let previousVoteRound;
     const escapeHtml = value => String(value ?? "").replace(/[&<>\"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"})[c]);
     const displayName = value => String(value ?? "").normalize("NFKC").replace(/\p{Cf}/gu, "").trim();
+    const initials = value => displayName(value).split(/\s+/).slice(0, 2).map(part => Array.from(part)[0] || "").join("").toUpperCase();
+    const numberFormat = new Intl.NumberFormat();
+    const count = value => numberFormat.format(value ?? 0);
+    function battleMeter(values, label) {
+      const bar = document.createElement("div");
+      bar.className = "battle-bar";
+      bar.setAttribute("role", "img");
+      bar.setAttribute("aria-label", label);
+      const total = values.reduce((sum, points) => sum + points, 0);
+      values.forEach((points, index) => {
+        const segment = document.createElement("i");
+        segment.style.flexGrow = total ? points : 1;
+        segment.style.setProperty("--bar", accentColors[index % accentColors.length]);
+        bar.append(segment);
+      });
+      return bar;
+    }
+    function updateClock() {
+      if (revealUntil && Date.now() >= revealUntil) {
+        revealUntil = 0;
+        render(payloadState);
+      }
+      if (!activeRound) return;
+      const seconds = Math.max(0, Math.ceil((Date.parse(activeRound.deadlineAt) - Date.now()) / 1000));
+      const clock = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+      roundHeader.querySelector("span").textContent = clock + (!seconds && activeRound.format?.holdAtZero ? " · Scoring open" : "");
+    }
+    function showVotes(round, hidden, participants) {
+      const roundId = round?.id;
+      const format = round?.format;
+      const votes = format?.interactionVotes || {};
+      if (roundId !== previousVoteRound || hidden || !format?.voteBubbles) {
+        voteBubbles.replaceChildren();
+      } else {
+        for (const [id, total] of Object.entries(votes)) {
+          const gained = total - (previousVotes[id] || 0);
+          if (gained <= 0) continue;
+          const participant = participants.find(item => item.id === id);
+          if (!participant) continue;
+          const element = document.createElement("span");
+          element.className = "vote-bubble";
+          const points = document.createElement("b");
+          points.textContent = "+" + count(gained);
+          element.append(points, displayName(participant.name));
+          voteBubbles.append(element);
+          if (voteBubbles.children.length > 3) voteBubbles.firstElementChild.remove();
+          setTimeout(() => element.remove(), (format.voteBubbleSeconds || 3) * 1000);
+        }
+      }
+      previousVoteRound = roundId;
+      previousVotes = votes;
+    }
     function render(payload) {
-      const guests = payload.scores.filter(score => score.participant.id !== null && score.participant.role !== "host");
-      board.innerHTML = guests.map((score, index) => `<div class="row"><span class="rank">${index + 1}</span><span class="name">${escapeHtml(displayName(score.participant.name))}<small class="handle">${score.participant.handle ? `@${escapeHtml(score.participant.handle)}` : ""}</small></span><span class="points">${score.points.toLocaleString()}<small>points</small></span></div>`).join("");
+      payloadState = payload;
+      const latest = payload.show.rounds?.at(-1);
+      activeRound = latest && !latest.endedAt ? latest : null;
+      const closing = latest?.endedAt && modeNames[latest.format?.mode] && Date.now() - Date.parse(latest.endedAt) < 8000;
+      revealUntil = closing ? Date.parse(latest.endedAt) + 8000 : 0;
+      const displayed = activeRound || (closing ? latest : null);
+      const ready = !displayed && payload.show.readyLineup;
+      const format = displayed?.format || ready?.format;
+      const result = displayed && payload.roundResults?.[displayed.id];
+      const hidePoints = Boolean(ready || format?.stickerDisplayOnly || activeRound && format?.hideScores);
+      showVotes(activeRound, hidePoints, payload.show.participants);
+      roundHeader.hidden = !displayed && !ready;
+      if (activeRound) {
+        roundHeader.querySelector("strong").textContent = (modeNames[format?.mode] || "Round") + " " + activeRound.number + (format?.phase ? " · " + format.phase : "");
+        updateClock();
+      } else if (closing) {
+        roundHeader.querySelector("strong").textContent = "Round " + latest.number + " results";
+        roundHeader.querySelector("span").textContent = latest.endReason === "target" ? "Target reached" : "";
+      } else if (ready) {
+        roundHeader.querySelector("strong").textContent = modeNames[format.mode] || "Round";
+        roundHeader.querySelector("span").textContent = "Ready";
+      }
+      const scores = displayed ? payload.roundScores[displayed.id] : payload.scores;
+      let guests = scores.filter(score => score.participant.id !== null && score.participant.role !== "host");
+      if (ready) guests = ready.lineupIds.flatMap(id => {
+        const participant = payload.show.participants.find(item => item.id === id && item.role === "guest");
+        return participant ? [{ participant, points: 0 }] : [];
+      });
+      if (["duel", "multi", "teams"].includes(format?.mode)) guests = format.stageIds.map(id => guests.find(score => score.participant.id === id)).filter(Boolean);
+      formatOverlay.replaceChildren();
+      if (result && !hidePoints) {
+        const camps = result.sides?.length ? result.sides : result.teams.length ? result.teams : result.entries;
+        if (camps.length > 1 && ["duel", "multi", "teams"].includes(format.mode)) {
+          const bar = battleMeter(camps.map(item => item.points), "Battle score breakdown");
+          if (result.sides?.length === 2) {
+            const panel = document.createElement("div");
+            panel.className = "battle-panel";
+            const counts = document.createElement("div");
+            counts.className = "battle-counts";
+            counts.innerHTML = result.sides.map((side, index) => {
+              const badge = index === 0 && result.defenderStreak ? `<span class="streak-score">${count(result.defenderStreak)} win streak</span>` : "";
+              return `<div class="battle-side" style="--side:${accentColors[index]}"><small>${escapeHtml(side.role)}</small><strong>${count(side.points)}</strong></div>${badge}`;
+            }).join("");
+            panel.append(counts, bar);
+            formatOverlay.append(panel);
+          } else formatOverlay.append(bar);
+        }
+        if (result.target) {
+          const target = document.createElement("div");
+          target.className = "target-panel";
+          target.dataset.reached = String(result.targetReached);
+          const earned = result.entries[0]?.points ?? 0;
+          const title = result.targetRank ? `Chase rank ${count(result.targetRank)}` : `Target ${count(result.target)}`;
+          const status = result.targetReached ? "Target reached" : `${count(result.remainingPoints)} to go`;
+          target.innerHTML = `<div class="target-counts"><strong>${title}</strong><span class="subline">${status}</span></div>`;
+          const bar = battleMeter([Math.min(earned, result.target), result.remainingPoints], `${count(earned)} of ${count(result.target)} points`);
+          bar.lastElementChild.style.background = "transparent";
+          target.append(bar);
+          formatOverlay.append(target);
+        }
+        const notes = result.teams.map(item => item.name + " " + item.points.toLocaleString());
+        if (closing && result.winnerId && ["duel", "multi"].includes(format.mode)) {
+          const winner = guests.find(score => score.participant.id === result.winnerId);
+          if (winner) notes.push("Winner · " + displayName(winner.participant.name));
+        }
+        if (notes.length) {
+          const tag = document.createElement("div");
+          tag.className = "mode-tag";
+          tag.textContent = notes.join(" · ");
+          formatOverlay.append(tag);
+        }
+      }
+      rankings.classList.toggle("sticker-grid", format?.mode === "sticker" || format?.mode === "teams");
+      rankings.innerHTML = guests.map((score, index) => {
+        const cast = format?.cast.find(member => member.id === score.participant.id);
+        const detail = cast?.sticker || (score.participant.handle ? "@" + score.participant.handle : "");
+        const lead = !hidePoints && result?.winnerId === score.participant.id && ["duel", "multi"].includes(format?.mode);
+        const side = result?.sides?.find(item => item.id === score.participant.id);
+        const sideGifts = format?.mode === "duel" ? (index === 0 ? format.defenderGifts : format.challengerGifts) : [];
+        const gifts = sideGifts?.length ? sideGifts : cast?.featuredGift ? [cast.featuredGift] : [];
+        const featured = gifts.length ? `<small class="gift-label">${escapeHtml(gifts.join(" · "))}</small>` : "";
+        const badge = format?.mode === "duel" ? `<span class="initials" style="--side:${accentColors[index]}" aria-hidden="true">${escapeHtml(initials(score.participant.name))}</span>` : String(index + 1);
+        const stats = side && !hidePoints && side.events ? `<small class="handle">${count(side.events)} gift events · ${count(side.viewers)} gifters</small>` : "";
+        return `<div class="row${lead ? " leader" : ""}"><span class="rank">${badge}</span><span class="name">${escapeHtml(displayName(score.participant.name))}<small class="handle">${escapeHtml(detail)}</small>${featured}${stats}</span><span class="points">${hidePoints ? "—" : count(score.points)}<small>points</small></span></div>`;
+      }).join("");
     }
     function connect() {
       const socket = new WebSocket(`ws://${location.host}/events`);
       socket.addEventListener("message", event => render(JSON.parse(event.data)));
       socket.addEventListener("close", () => setTimeout(connect, 1500));
     }
+    setInterval(updateClock, 250);
     connect();
   </script>
 </body>

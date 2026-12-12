@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Scorekeeper widget</title>
+  <link rel="stylesheet" href="/widget.css">
+  <link rel="stylesheet" href="/widget-supplements.css">
+  <script type="module" src="/widget.js"></script>
+</head>
+<body>
+  <main hidden>
+    <header class="widget-header">
+      <span class="widget-mark" aria-hidden="true"></span>
+      <h1></h1>
+    </header>
+    <div class="widget-body"></div>
+  </main>
+  <canvas id="effects" aria-hidden="true" hidden></canvas>
+  <div class="effect-caption" hidden>
+    <span class="effect-label"></span>
+    <strong></strong>
+    <span class="effect-viewer"></span>
+  </div>
+  <div class="preview-controls" hidden>
+    <button type="button" data-effect="gift">Preview gift effect</button>
+    <button type="button" data-effect="like">Preview like effect</button>
+  </div>
+</body>
+</html>

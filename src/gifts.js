@@ -114,9 +114,9 @@ export function normalizeGift(raw, participants, receivedAt = new Date()) {
     sourceMessageId: text(raw.common?.msgId || raw.msgId),
     receivedAt: receivedAt.toISOString(),
     sender: {
-      userId: text(raw.user?.userId || raw.userId),
-      handle: text(raw.user?.uniqueId || raw.uniqueId),
-      name: text(raw.user?.nickname || raw.nickname || raw.user?.uniqueId || "Unknown viewer")
+      userId: [raw.user?.userId, raw.user?.idStr, raw.user?.id, raw.userId].map(text).find(id => id && id !== "0") || "",
+      handle: text(raw.user?.uniqueId || raw.user?.displayId || raw.uniqueId),
+      name: text(raw.user?.nickname || raw.nickname || raw.user?.uniqueId || raw.user?.displayId || raw.uniqueId || "Unknown viewer")
     },
     gift: {
       id: text(raw.giftId),
@@ -140,7 +140,7 @@ export function normalizeGift(raw, participants, receivedAt = new Date()) {
   };
 }
 
-export function calculateScores(show) {
+export function calculateScores(show, { includeAllEpochs = false } = {}) {
   const multiGuest = show.participants.some(participant => participant.role === "guest");
   const visibleParticipants = multiGuest ? show.participants.filter(participant => participant.role !== "host") : show.participants;
   const scores = new Map(visibleParticipants.map(participant => [participant.id, {
@@ -159,7 +159,7 @@ export function calculateScores(show) {
   };
 
   for (const event of show.gifts) {
-    if (!event.scoreable || (event.scoreEpoch ?? 0) !== (show.scoreEpoch ?? 0)) continue;
+    if (!event.scoreable || (!includeAllEpochs && (event.scoreEpoch ?? 0) !== (show.scoreEpoch ?? 0))) continue;
     const score = scores.get(event.participantId) || unassigned;
     score.points += number(event.gift.totalValue) || number(event.gift.repeatCount, 1);
     score.coins += number(event.gift.totalValue);

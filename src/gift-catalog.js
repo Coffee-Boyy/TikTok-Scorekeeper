@@ -8,7 +8,7 @@ const GIFT_CATALOG = [
   "Trophy", "Crown", "King's Crown", "Level Up", "Spotlight", "Red Carpet",
   "Lollipop", "Chocolate", "Cotton Candy", "Cake", "Ice Cream Sundae", "Popcorn",
   "Beer Mug", "Wine Glass", "Cocktail", "Champagne", "Coffee", "Boba Tea",
-  "Balloon", "Teddy Bear", "Panda", "Dolphin", "Whale", "Swan", "Eagle", "Tiger",
+  "Balloon", "Teddy Bear", "Panda", "Lucky Pig", "Dolphin", "Whale", "Swan", "Eagle", "Tiger",
   "Dragon", "Unicorn", "Mermaid", "Genie", "Magic Wand", "Crystal Ball",
   "Roller Coaster", "Ferris Wheel", "Merry-Go-Round", "Big Movie", "Theater",
   "Sports Car", "Motorcycle", "Helicopter", "Private Jet", "Yacht", "Train",

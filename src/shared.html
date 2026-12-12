@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shared Scorekeeper room</title>
+  <style>
+    body { margin:0 auto; padding:32px 20px; max-width:850px; background:#0c111a; color:#eff6ff; font:16px/1.45 system-ui,sans-serif; }
+    section { margin:20px 0; padding:16px; background:#161f30; border:1px solid #334055; border-radius:10px; }
+    li { margin:5px 0; } small { color:#aebbd1; } strong { color:#56e9dc; }
+  </style>
+</head>
+<body>
+  <h1>Shared Scorekeeper room</h1><p id="status" role="status">Loading invitation…</p>
+  <section id="rank" hidden><h2>Live rankings</h2><ol></ol></section>
+  <section id="reports" hidden><h2>Session reports</h2><div></div></section>
+  <script>
+    const token = location.hash.slice(1);
+    const status = document.querySelector("#status");
+    const render = (tag, text) => {
+      const element = document.createElement(tag);
+      element.textContent = text;
+      return element;
+    };
+    async function load() {
+      try {
+        const headers = { Authorization: "Bearer " + token };
+        const result = await fetch("/rankings", { headers });
+        if (!result.ok) throw new Error("This invitation is unavailable or has been revoked.");
+        const live = await result.json();
+        status.textContent = "@" + live.room + " · " + live.device;
+        const rank = document.querySelector("#rank");
+        rank.hidden = false;
+        rank.querySelector("ol").replaceChildren(...live.rows.map(row => render("li", row.name + " — " + row.points.toLocaleString())));
+        const report = await fetch("/reports", { headers });
+        const section = document.querySelector("#reports");
+        section.hidden = !report.ok;
+        if (report.ok) {
+          const { sessions } = await report.json();
+          section.querySelector("div").replaceChildren(...sessions.map(session => {
+            const article = document.createElement("article");
+            article.append(render("h3", session.title), render("p", session.total.toLocaleString() + " points · " + session.count + " gifts"),
+              render("small", session.creators.map(row => row.name + " " + row.points).join(" · ")));
+            return article;
+          }));
+        }
+      } catch (error) {
+        status.textContent = error.message;
+        document.querySelector("#rank").hidden = true;
+        document.querySelector("#reports").hidden = true;
+      }
+    }
+    if (token) { void load(); setInterval(load, 5000); }
+    else status.textContent = "Open the full invitation link supplied by the room operator.";
+  </script>
+</body>
+</html>

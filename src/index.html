@@ -3,9 +3,10 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; frame-src http://127.0.0.1:17342">
   <title>TikTok LIVE Scorekeeper</title>
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="stage-picker.css">
 </head>
 <body>
   <header class="titlebar">
@@ -22,13 +23,29 @@
 
     <div class="header-actions">
       <div id="status" class="status-pill" data-state="disconnected"><span></span><b>Not connected</b></div>
-      <input id="username" aria-label="Host username" autocomplete="off" placeholder="@creator">
+      <input id="username" aria-label="Host username or TikTok LIVE URL" autocomplete="off" placeholder="@creator or LIVE URL" list="recent-rooms">
+      <datalist id="recent-rooms"></datalist>
       <button id="connect" class="button success">Connect</button>
       <div class="menu-anchor">
-        <button id="tools-menu-button" class="button ghost icon-button menu-button" aria-haspopup="true" aria-expanded="false" aria-controls="tools-menu" title="Session tools: guests, overlay URL, settings, export" aria-label="Session tools"><svg class="toolbar-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v2m0 13v2m8.5-8.5h-2m-13 0h-2m14.5-6.5-1.4 1.4M7.4 16.6 6 18m12 0-1.4-1.4M7.4 7.4 6 6m6 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z"/></svg></button>
+        <button id="tools-menu-button" class="button ghost icon-button menu-button" aria-haspopup="true" aria-expanded="false" aria-controls="tools-menu" title="Session tools: guests, overlay URL, settings, export" aria-label="Session tools">
+          <svg class="toolbar-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <polygon points="10,4.9 10.4,1.9 13.6,1.9 14,4.9
+              15.6,5.5 18,3.7 20.3,6 18.5,8.4
+              19.1,10 22.1,10.4 22.1,13.6 19.1,14
+              18.5,15.6 20.3,18 18,20.3 15.6,18.5
+              14,19.1 13.6,22.1 10.4,22.1 10,19.1
+              8.4,18.5 6,20.3 3.7,18 5.5,15.6
+              4.9,14 1.9,13.6 1.9,10.4 4.9,10
+              5.5,8.4 3.7,6 6,3.7 8.4,5.5"/>
+            <circle cx="12" cy="12" r="3.25"/>
+          </svg>
+        </button>
         <div id="tools-menu" class="popover" role="menu" aria-labelledby="tools-menu-button" hidden>
           <p class="popover-heading">Session tools</p>
           <button class="menu-item" role="menuitem" id="discover-guests"><span>Refresh guests</span><kbd>Ctrl G</kbd></button>
+          <button class="menu-item" role="menuitem" id="room-presets" disabled>Room presets</button>
+          <button class="menu-item" role="menuitem" id="open-studio">Live tools</button>
+          <button class="menu-item" role="menuitem" id="open-widgets">Widgets</button>
           <button class="menu-item" role="menuitem" id="copy-overlay"><span>Copy OBS overlay URL</span><kbd>Ctrl Shift O</kbd></button>
           <span class="popover-sep"></span>
           <button class="menu-item" role="menuitem" id="settings"><span>Settings</span><kbd>Ctrl ,</kbd></button>
@@ -45,16 +62,43 @@
     <section class="panel scoreboard-panel">
       <div class="section-heading">
         <h2 class="white-title">Scoreboard</h2>
+        <div class="round-tools">
+          <select id="score-scope" aria-label="Scoreboard results" hidden></select>
+          <span id="round-clock" class="round-clock" role="timer" aria-live="off" hidden></span>
+          <form id="round-start" class="round-start">
+            <label for="round-seconds">Seconds</label>
+            <input id="round-seconds" type="number" min="1" max="7200" step="1" value="180" required>
+            <button id="start-round" class="button success" type="submit" disabled>Start round</button>
+          </form>
+          <button id="end-round" class="button ghost" type="button" hidden>End round</button>
+          <button id="ready-round" class="button ghost" type="button" hidden>Ready lineup</button>
+          <button id="extend-round" class="button ghost" type="button" hidden></button>
+        </div>
         <div class="menu-anchor scoreboard-menu-anchor">
           <button id="scoreboard-menu-button" class="button ghost icon-button menu-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="scoreboard-menu" aria-label="Scoreboard options" title="Scoreboard options">&#8943;</button>
           <div id="scoreboard-menu" class="popover" role="menu" aria-labelledby="scoreboard-menu-button" hidden>
             <button id="copy-ranking" class="menu-item" type="button" role="menuitem">Copy formatted ranking comment</button>
+            <button id="open-breakdown" class="menu-item" type="button" role="menuitem" aria-controls="live-breakdown">Live breakdown</button>
             <span class="popover-sep"></span>
             <button id="reset-scores" class="menu-item menu-item-danger" type="button" role="menuitem">Reset scores</button>
           </div>
         </div>
       </div>
+      <div id="format-summary" class="format-summary" hidden></div>
+      <details id="stage-picker" class="stage-picker" hidden>
+        <summary>Choose next-round lineup</summary>
+        <div class="stage-picker-fields"></div>
+        <button class="button ghost" type="button">Use automatic lineup</button>
+      </details>
       <div id="scoreboard" class="scoreboard"></div>
+      <div id="live-breakdown" class="live-breakdown" hidden>
+        <div class="breakdown-tools">
+          <label>Break down by <select id="breakdown-kind"><option value="viewers">Gifters</option><option value="gifts">Gifts</option><option value="guests">Performers</option></select></label>
+          <label>Find <input id="breakdown-search" type="search" placeholder="Name or gift"></label>
+          <button type="button" id="close-breakdown" class="button ghost">Close breakdown</button>
+        </div>
+        <div id="breakdown-results"></div>
+      </div>
     </section>
 
     <section class="panel event-panel">
@@ -90,6 +134,71 @@
     <p id="notice" class="notice" role="status" aria-live="polite"></p>
     <span class="statusbar-item">Overlay 127.0.0.1:17342/overlay</span>
   </footer>
+
+  <dialog id="preset-dialog" class="modal" aria-labelledby="preset-title">
+    <div class="modal-body">
+      <h2 id="preset-title">Room presets</h2>
+      <p id="preset-room" class="modal-sub"></p>
+      <form id="preset-load" class="preset-fields">
+        <label class="settings-stack">Saved presets <select id="preset-choice"></select></label>
+        <button class="button ghost" type="submit">Apply</button>
+        <button id="preset-delete" class="button ghost" type="button" disabled>Delete preset</button>
+      </form>
+      <form id="preset-add-guest" class="preset-fields">
+        <label class="settings-stack">Guest username <input id="preset-guest" placeholder="@guest" autocomplete="off" maxlength="33" required></label>
+        <button class="button ghost" type="submit">Add guest</button>
+      </form>
+      <form id="preset-save" class="preset-form">
+        <fieldset class="preset-lineup">
+          <legend>Guest lineup</legend>
+          <div id="preset-guests" class="preset-guests"></div>
+        </fieldset>
+        <p class="settings-help">The preset includes routing rules for the selected guests. Use the same name to update a saved preset.</p>
+        <div class="preset-fields">
+          <label class="settings-stack">Preset name <input id="preset-name" maxlength="60" required></label>
+          <button class="button success" type="submit">Save &amp; apply</button>
+        </div>
+      </form>
+      <p id="preset-feedback" class="notice" role="status"></p>
+      <div class="modal-actions"><button id="preset-close" class="button ghost" type="button">Done</button></div>
+    </div>
+  </dialog>
+
+  <dialog id="studio-dialog" class="modal studio-modal" aria-labelledby="studio-title">
+    <div class="modal-body">
+      <div class="studio-title-bar"><h2 id="studio-title">Live tools</h2><span id="studio-room"></span></div>
+      <div id="studio-tabs" class="settings-tabs" role="tablist">
+        <button type="button" class="settings-tab" role="tab" id="studio-tab-format" aria-controls="studio-workspace" aria-selected="true" data-tab="format">Show format</button>
+        <button type="button" class="settings-tab" role="tab" id="studio-tab-widgets" aria-controls="studio-workspace" aria-selected="false" data-tab="widgets">Widgets</button>
+        <button type="button" class="settings-tab" role="tab" id="studio-tab-reports" aria-controls="studio-workspace" aria-selected="false" data-tab="reports">Reports</button>
+        <button type="button" class="settings-tab" role="tab" id="studio-tab-sharing" aria-controls="studio-workspace" aria-selected="false" data-tab="sharing">Sharing</button>
+        <button type="button" class="settings-tab" role="tab" id="studio-tab-language" aria-controls="studio-workspace" aria-selected="false" data-tab="language">Language</button>
+      </div>
+      <div id="studio-workspace" role="tabpanel" aria-labelledby="studio-tab-format">
+        <nav id="widget-library" aria-label="Widget types" hidden></nav>
+        <div id="studio-content"></div>
+        <aside id="studio-preview" hidden>
+          <div class="studio-preview-heading"><h3>On-air preview</h3><button type="button" id="studio-popout" class="button ghost">Pop out</button></div>
+          <iframe id="studio-preview-frame" title="On-air widget preview" sandbox="allow-scripts allow-same-origin"></iframe>
+        </aside>
+      </div>
+      <div class="modal-actions"><p id="studio-notice" class="notice" role="status"></p><button type="button" id="studio-done" class="button ghost">Done</button></div>
+    </div>
+  </dialog>
+
+  <dialog id="viewer-dialog" class="modal" aria-labelledby="viewer-title">
+    <form id="viewer-form" class="modal-body">
+      <h2 id="viewer-title">Viewer gift assignment</h2><p id="viewer-name" class="modal-sub"></p>
+      <label class="settings-stack">Guest <select id="viewer-guest"></select></label>
+      <label class="settings-stack">Apply to <select id="viewer-scope">
+        <option value="single">This gift</option><option value="future">This gift and future gifts</option>
+        <option value="all">All gifts from this viewer in this show</option><option value="clear">Clear the viewer's binding</option>
+      </select></label>
+      <p id="viewer-error" class="notice error" role="alert"></p>
+      <div class="modal-actions"><button id="viewer-cancel" type="button" class="button ghost">Cancel</button>
+        <button type="submit" class="button success">Apply</button></div>
+    </form>
+  </dialog>
 
   <dialog id="settings-dialog" class="modal settings-modal" aria-labelledby="settings-title">
     <div class="modal-body">
@@ -140,7 +249,7 @@
       </section>
       <section id="settings-panel-routing" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-routing" hidden>
       <h3 id="routing-title">Gift routing rules</h3>
-      <p class="settings-help">Always credit a specific gift to a guest, even when sent to someone else. Rule changes save immediately.</p>
+      <p class="settings-help">Always credit a specific gift to a guest, even when sent to someone else. Changes save immediately for this room.</p>
       <ul id="routing-list" class="routing-list"></ul>
       <form id="routing-form" class="routing-form">
         <div class="routing-row">
@@ -162,6 +271,9 @@
     <ul id="gift-list" class="combo-list" role="listbox" popover="manual"></ul>
   </dialog>
   <script src="gift-catalog.js"></script>
+  <script src="locales.js"></script>
+  <script src="stage-picker.js"></script>
   <script src="renderer.js"></script>
+  <script src="studio-renderer.js"></script>
 </body>
 </html>
