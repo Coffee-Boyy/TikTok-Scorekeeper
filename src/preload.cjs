@@ -1,6 +1,10 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("scorekeeper", {
+  studio: (action, input) => ipcRenderer.invoke("studio:command", action, input),
+  studioImage: () => ipcRenderer.invoke("studio:image"),
+  studioBackup: restore => ipcRenderer.invoke("studio:backup", restore),
+  copyBoard: board => ipcRenderer.invoke("studio:copy", board),
   getState: () => ipcRenderer.invoke("app:state"),
   assignGift: (giftId, participantId) => ipcRenderer.invoke("gift:assign", giftId, participantId),
   assignGifts: (giftIds, participantId) => ipcRenderer.invoke("gift:assign-many", giftIds, participantId),
@@ -20,6 +24,12 @@ contextBridge.exposeInMainWorld("scorekeeper", {
   copyRanking: () => ipcRenderer.invoke("ranking:copy"),
   copyOverlay: () => ipcRenderer.invoke("overlay:copy"),
   exportCsv: () => ipcRenderer.invoke("show:export"),
+  getReports: date => ipcRenderer.invoke("reports:index", date),
+  getReportRange: (from, to) => ipcRenderer.invoke("reports:range", from, to),
+  getDailyReport: date => ipcRenderer.invoke("reports:day", date),
+  getShowReport: showId => ipcRenderer.invoke("reports:show", showId),
+  exportShowReport: showId => ipcRenderer.invoke("reports:export-show", showId),
+  exportDailyReport: date => ipcRenderer.invoke("reports:export-day", date),
   onStateChanged: callback => {
     const listener = (_event, state) => callback(state);
     ipcRenderer.on("state:changed", listener);

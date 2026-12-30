@@ -74,6 +74,7 @@ function render(next) {
   }
   seenGiftVersions = giftVersions;
   state = next;
+  window.studioView?.update(next);
   byId("show-title").textContent = state.show.title;
   byId("show-meta").textContent = describeShow(state.show);
   if (!byId("username").value) byId("username").value = state.show.hostUsername ? `@${state.show.hostUsername}` : "";
@@ -109,6 +110,7 @@ function render(next) {
   byId("copy-ranking").disabled = !canCopyRanking;
   byId("reset-scores").disabled = !state.show.gifts.some(event => event.scoreable && (event.scoreEpoch ?? 0) === (state.show.scoreEpoch ?? 0));
   renderLedger();
+  window.reportView?.scheduleRefresh();
   if (settingsDialog.open) updateRankingPreview();
 }
 
@@ -257,6 +259,7 @@ const toolForShortcut = event => {
   if (key === "," && !event.shiftKey) return "settings";
   if (key === "o" && event.shiftKey) return "copy-overlay";
   if (key === "e" && !event.shiftKey) return "export";
+  if (key === "r" && !event.shiftKey) return "open-reports";
   return null;
 };
 

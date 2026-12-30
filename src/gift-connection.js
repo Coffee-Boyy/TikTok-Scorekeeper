@@ -29,14 +29,15 @@ export function connectionFailure(error) {
 }
 
 export class GiftConnection {
-  constructor({ onStatus, onRoom, onGift, onLink, onLinkError, onFatal, onRecovered, onRateLimit = () => {}, onConnected = () => {}, getCooldownUntil = () => 0, shouldReconnect = () => true, createClient = username => new TikTokLiveConnection(username, {
-    processInitialData: false,
+  constructor({ onStatus, onRoom, onGift, onAudience, onLink, onLinkError, onFatal, onRecovered, onRateLimit = () => {}, onConnected = () => {}, getCooldownUntil = () => 0, shouldReconnect = () => true, createClient = username => new TikTokLiveConnection(username, {
+    processInitialData: true,
     fetchRoomInfoOnConnect: false,
     authenticateWs: false
   }), setTimer = setTimeout, clearTimer = clearTimeout }) {
     this.onStatus = onStatus;
     this.onRoom = onRoom;
     this.onGift = onGift;
+    this.onAudience = onAudience;
     this.onLink = onLink;
     this.onLinkError = onLinkError;
     this.onFatal = onFatal;
@@ -51,6 +52,13 @@ export class GiftConnection {
     this.generation = 0;
     this.attempt = 0;
     this.everConnected = false;
+  }
+
+  async roomInfo(roomId) {
+    const client = this.client, generation = this.generation;
+    if (!client || String(client.roomId) !== String(roomId)) return null;
+    const info = await client.fetchRoomInfo(roomId);
+    return this.isCurrent(client, generation) ? info : null;
   }
 
   start(username) {
@@ -127,6 +135,11 @@ export class GiftConnection {
     this.client = client;
     let ready = false;
     const pendingGifts = [];
+    const pendingLinks = [];
+    // The initial response can contain both the current lineup and historical gifts.
+    // Only the roster is useful until the live WebSocket is attached.
+    let liveSocket = false;
+    client.on("websocketConnected", () => { liveSocket = true; });
     let giftQueue = Promise.resolve();
     const enqueueGift = gift => {
       giftQueue = giftQueue.then(() => this.isCurrent(client, generation) ? this.onGift(gift) : undefined)
@@ -139,15 +152,27 @@ export class GiftConnection {
     client.on("gift", gift => {
       if (!this.isCurrent(client, generation)) return;
       if (ready) enqueueGift(gift);
-      else pendingGifts.push(gift);
+      else if (liveSocket) pendingGifts.push(gift);
     });
-    client.on("decodedData", (_event, decoded) => {
-      if (!this.isCurrent(client, generation) || !/Link|Battle|Group/i.test(decoded?.type || "")) return;
-      void Promise.resolve().then(() => this.onLink(decoded.data)).catch(error => {
-        if (!this.isCurrent(client, generation)) return;
-        console.error("Could not update LIVE guests", error);
-        this.onLinkError?.(error);
+    for (const type of ["like", "follow", "chat", "member"]) {
+      client.on(type, data => {
+        if (ready && this.isCurrent(client, generation)) this.onAudience?.(type, data);
       });
+    }
+    const receiveLink = async data => {
+      if (!this.isCurrent(client,generation)) return;
+      try {
+        await this.onLink?.(data);
+      } catch (error) {
+        if (this.isCurrent(client,generation)) this.onLinkError?.(error);
+      }
+    };
+    client.on("decodedData", (method, decoded) => {
+      if (!this.isCurrent(client, generation) || !/Link|Battle|Group/i.test(decoded?.type || method || "")) return;
+      const data = decoded?.data ?? decoded;
+      if (!data) return;
+      if (ready) void receiveLink(data);
+      else pendingLinks.push(data);
     });
     client.on("streamEnd", () => {
       if (this.isCurrent(client, generation)) this.fatal("The host's LIVE ended. Connect again when the next stream starts.");
@@ -173,6 +198,9 @@ export class GiftConnection {
         console.error("Could not initialize stream session", error);
         return this.fatal("Could not save the stream session. Check disk space and app data access, then connect again.");
       }
+      if (!this.isCurrent(client, generation)) return;
+      for (const data of pendingLinks) await receiveLink(data);
+      pendingLinks.length = 0;
       if (!this.isCurrent(client, generation)) return;
       ready = true;
       for (const gift of pendingGifts) enqueueGift(gift);

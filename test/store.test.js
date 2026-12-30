@@ -245,6 +245,57 @@ test("starts a show per stream session and keeps later segments together", async
   }
 });
 
+test("keeps one show across midnight and reports gifts by local day across shows", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "scorekeeper-reports-test-"));
+  try {
+    const store = new ShowStore(directory);
+    await store.initialize();
+    await store.beginStreamSession({ roomId: "room-1", hostUsername: "host" });
+    await store.addParticipant({ name: "Guest", handle: "guest" });
+    const firstShowId = store.show.id;
+    const firstGuestId = store.show.participants.find(item => item.role === "guest").id;
+    const gift = (id, receivedAt, participantId) => ({
+      id, receivedAt, sender: { userId: "viewer", handle: "viewer", name: "Viewer" },
+      gift: { id: "rose", name: "Rose", repeatCount: 2, unitValue: 1, totalValue: 2 },
+      scoreable: true, participantId, assignmentMethod: participantId ? "manual" : "unassigned"
+    });
+    await store.recordGift(gift("before-midnight", new Date(2026, 0, 1, 23, 59).toISOString(), null), {});
+    await store.assignGift("before-midnight", firstGuestId);
+    await store.recordGift(gift("after-midnight", new Date(2026, 0, 2, 0, 1).toISOString(), firstGuestId), {});
+    assert.equal(store.reportIndex("2026-01-01").daily.shows.length, 1);
+    assert.equal(store.reportIndex("2026-01-02").daily.shows[0].id, firstShowId);
+    assert.equal(store.reportIndex("2026-01-01").daily.unassignedEvents, 0);
+
+    await store.beginStreamSession({ roomId: "room-2", hostUsername: "host" });
+    await store.addParticipant({ name: "Guest", handle: "guest" });
+    const secondGuestId = store.show.participants.find(item => item.role === "guest").id;
+    await store.recordGift(gift("second-show", new Date(2026, 0, 2, 2).toISOString(), secondGuestId), {});
+    const reopened = new ShowStore(directory);
+    await reopened.initialize();
+    const day = reopened.reportIndex("2026-01-02");
+    assert.equal(day.shows.length >= 2, true);
+    assert.equal(day.daily.shows.length, 2);
+    assert.equal(day.daily.guests.find(guest => guest.name === "Guest").points, 4);
+    assert.equal(day.daily.uniqueGifters, 1);
+    const range = reopened.reportRange("2026-01-01", "2026-01-02");
+    assert.deepEqual(range.days.map(item => item.points), [2, 4]);
+    assert.equal(range.showCount, 2);
+    assert.equal(range.guests.find(guest => guest.name === "Guest").points, 6);
+    assert.equal(range.gifters[0].gifts, 6);
+    assert.equal(range.hours[23].points, 2);
+    assert.equal(range.hours[0].points, 2);
+    assert.equal(range.unassignedEvents, 0);
+    assert.equal(reopened.reportRange("2026-03-07", "2026-03-09").days.length, 3);
+    assert.equal(reopened.reportShow(firstShowId).scores.find(score => score.participant.name === "Guest").points, 4);
+    assert.match(reopened.reportCsv(firstShowId).csv, /before-midnight|Rose/);
+    assert.match(reopened.reportDailyCsv("2026-01-02"), /"time_zone"/);
+    assert.throws(() => reopened.reportIndex("2026-02-30"), /valid report date/);
+    assert.throws(() => reopened.reportRange("2026-01-02", "2026-01-01"), /1 to 366 days/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("reassigns an earlier recipient once a guest is discovered", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "scorekeeper-recipient-test-"));
   try {

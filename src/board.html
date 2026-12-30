@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>LIVE · Studio overlay</title>
+  <link rel="stylesheet" href="boards.css">
+</head>
+<body style="background:transparent;margin:0;overflow:hidden">
+  <div id="source" class="broadcast"></div>
+  <script type="module">
+    import { mount, clocks } from "./boards.js";
+    const view = new URLSearchParams(location.search).get("view") || "active";
+    const root = document.getElementById("source");
+    function connect() {
+      const socket = new WebSocket("ws://"+location.host+"/boards");
+      socket.onmessage = e => mount(root,view,JSON.parse(e.data));
+      socket.onclose = () => setTimeout(connect,1500);
+    }
+    connect();
+    setInterval(() => clocks(root),200);
+  </script>
+</body>
+</html>

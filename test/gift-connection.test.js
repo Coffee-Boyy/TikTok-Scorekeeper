@@ -10,6 +10,7 @@ function harness({ saveGift = async () => {}, saveRoom = async () => {}, shouldR
   const timers = new Map();
   const gifts = [];
   const linkUpdates = [];
+  const audience = [];
   let recovered = 0;
   let nextTimer = 0;
   const listener = new GiftConnection({
@@ -23,6 +24,7 @@ function harness({ saveGift = async () => {}, saveRoom = async () => {}, shouldR
     onStatus: (state, detail) => statuses.push({ state, detail }),
     onRoom: saveRoom,
     onGift: async gift => { gifts.push(gift); await saveGift(gift); },
+    onAudience: (type, data) => audience.push([type, data]),
     onLink: async data => { linkUpdates.push(data); },
     onRecovered: async () => { recovered++; },
     shouldReconnect,
@@ -41,7 +43,7 @@ function harness({ saveGift = async () => {}, saveRoom = async () => {}, shouldR
   const settle = async () => {
     for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
   };
-  return { listener, clients, statuses, timers, gifts, linkUpdates, get recovered() { return recovered; }, fireTimer, settle };
+  return { listener, clients, statuses, timers, gifts, linkUpdates, audience, get recovered() { return recovered; }, fireTimer, settle };
 }
 
 test("reports a dropped socket, reconnects, and ignores the old socket", async () => {
@@ -169,4 +171,34 @@ test("a changed API key invalidates the connector's cached signing client", () =
     SignConfig.apiKey = oldKey;
     SignConfig.cachedInstance = oldClient;
   }
+});
+
+test("only the current ready room delivers interactions to the studio", async () => {
+  const h = harness();
+  h.listener.start("creator");
+  const first = h.clients[0];
+  first.emit("chat", { comment: "before room" });
+  await h.settle();
+  for (const type of ["like", "chat", "member", "follow"]) first.emit(type, { type });
+  h.listener.stop();
+  first.emit("like", { likeCount: 50 });
+  assert.deepEqual(h.audience.map(([type]) => type), ["like", "chat", "member", "follow"]);
+});
+
+test("uses initial roster data only after binding the room and never scores initial playback gifts", async () => {
+  let releaseRoom;
+  const h = harness({ saveRoom: () => new Promise(resolve => { releaseRoom = resolve; }) });
+  h.listener.start("testroom");
+  const client = h.clients[0];
+  client.emit("decodedData", "WebcastLinkMessage", {data:{enterContent:{linkedUsers:[{userId:"6"}]}}});
+  client.emit("gift", {id:"old"});
+  client.emit("websocketConnected");
+  client.emit("gift", {id:"live"});
+  await h.settle();
+  assert.equal(h.linkUpdates.length,0);
+  releaseRoom();
+  await h.settle();
+  assert.equal(h.linkUpdates[0].enterContent.linkedUsers[0].userId,"6");
+  assert.deepEqual(h.gifts,[{id:"live"}]);
+  h.listener.stop();
 });

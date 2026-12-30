@@ -6,7 +6,7 @@ A local-first Electron research app that listens for TikTok LIVE gift events, re
 
 ## Run it
 
-Requires Node.js 20 or newer.
+Requires Node.js 24 or newer for development and tests. The packaged Electron app includes its own Node.js runtime.
 
 ```powershell
 npm install
@@ -30,13 +30,21 @@ Use **Scoreboard → ⋯ → Copy formatted ranking comment** to copy the curren
 
 The overlay is served only on the local machine at `http://127.0.0.1:17342/overlay`.
 
+## Studio rounds and browser sources
+
+Open **Team settings** to set up the cast and scoring rules, then use **Home** to collect and run rounds. **Live scoreboard** retains the full ledger, including gifts outside rounds. **Data report** opens the existing historical reports.
+
+For the screenshot layout, open **Extras → Crew & gifts → Copy overlay link** and add it to OBS or LIVE Studio as a browser source on the same computer. Start at **1260 × 680**. Edit **Crew banner**, **Profile border**, **Gift menu** and **Timer** separately. Save each editor to update the live source. Start with a rehearsal to verify gift names, placement and transparency.
+
+See [MCA Star walkthrough and operator guide](docs/mca-star.md) for the feature map, timing and attribution rules, browser-source sizes, and behavior inferred from the recording.
+
 ## Multi-guest attribution
 
 TikTok gift payloads are not consistent across standard LIVE, multi-guest, and battle modes. The app checks known recipient fields such as `receiverUserId`, `recipientUserId`, `toUserId`, `toMemberId`, and nested recipient objects.
 
-Initial guest discovery uses TikTok's `/webcast/room/enter/` response. The app observes the signed request through Electron's session network hooks, then reads its response using the same TikTok session. It also checks `/webcast/room/info/` and TikTok's multi-guest backup endpoint while discovering guests. The receiver retries transient navigation and capture failures and displays sign-in only if TikTok requires it. Login cookies stay in the persistent, sandboxed receiver session and are never copied into the scorekeeper database. The app reads cohost and multi-guest linked users, Group LIVE members, and battle participants, then merges later link-layer and group-change events from the standalone webcast connection. If TikTok provides no guest roster, the browser retries discovery while gift listening continues independently.
+Initial guest discovery uses TikTok's `/webcast/room/enter/` response. The muted receiver reads the original room response from TikTok's regional servers. It never replays the signed entry request. Use **⋯ → Refresh guests** or **Ctrl+G** to reload the roster without disconnecting the gift listener. The local `guest-discovery.json` file summarizes counts and response shapes for troubleshooting and omits signed URLs, raw responses and account IDs. It also checks `/webcast/room/info/` and TikTok's multi-guest backup endpoint while discovering guests. The receiver retries transient navigation and capture failures and displays sign-in only if TikTok requires it. Login cookies stay in the persistent, sandboxed receiver session and are never copied into the scorekeeper database. The app reads cohost and multi-guest linked users, Group LIVE members, and battle participants, then merges later link-layer and group-change events from the standalone webcast connection. If TikTok provides no guest roster, the browser retries discovery while gift listening continues independently.
 
-Gift and link events use a standalone `tiktok-live-connector` WebSocket in the app's main process. It starts from the host username before guest discovery, resolves the room independently, and reconnects if the WebSocket drops. It does not need the discovery browser to open or remain available. The connector uses EulerStream's default signing service to establish this public, unauthenticated WebSocket; the app does not send TikTok login cookies to that service or require an API key.
+Gift and link events use a standalone `tiktok-live-connector` WebSocket in the app's main process. It starts alongside guest discovery, resolves the room independently, and reconnects if the WebSocket drops. The initial message batch supplies roster updates only. Scoring begins with live WebSocket gifts. It does not need the discovery browser to open or remain available. The connector uses EulerStream's default signing service to establish this public, unauthenticated WebSocket; the app does not send TikTok login cookies to that service or require an API key.
 
 If the gift connection drops or a connection attempt times out, the app shows a prominent reconnect notice and retries with bounded exponential backoff (respecting signing-service rate limits). Once restored, it refreshes the guest roster and warns that events during the outage may have been missed. The **Disconnect** button works while connecting or retrying. If the LIVE ends, the username is rejected, or gift data cannot be saved, tracking stops and the app shows an actionable error; use **Connect** to retry. Guest discovery retries transient failures, then closes its receiver and reports when manual refresh or sign-in is needed. Closing the guest discovery window does not stop gift tracking.
 
@@ -59,6 +67,7 @@ Application data is stored under Electron's per-user application-data directory:
 - `shows/active-show.json` contains the current scored state.
 - `shows/<show-id>.jsonl` is the append-only research ledger containing normalized and raw gift payloads.
 - **Export CSV** creates a portable scored event table at a location you choose.
+- `shows/reports.sqlite` keeps reportable show snapshots and gift events across stream sessions. Open **⋯ → Reports** for a full reporting page with 7, 30, and 90 day presets or a custom range (up to 366 days). The page graphs daily trends, activity by local hour, guest rankings, gift mix, and top gifters. Select a day or show for a detailed breakdown and CSV export. A LIVE that crosses midnight remains one show; each gift counts on its local calendar day. Existing `active-show.json` data is imported when the app first starts with reporting enabled. Older JSONL files remain available as raw research records, but their later manual assignment corrections cannot be recovered reliably.
 
 Intermediate streak updates remain in JSONL for diagnostics, but the visible ledger coalesces them with the final `repeatEnd` event so one sent gift appears once and is scored once.
 

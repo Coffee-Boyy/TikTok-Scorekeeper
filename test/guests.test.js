@@ -118,3 +118,33 @@ test("extracts active room identity from TikTok's SIGI page bootstrap", () => {
   });
   assert.equal(extractPageBootstrap({ user: { roomId: "1" }, liveRoom: { status: 4 } }), null);
 });
+
+test("reads nested LIVE rooms while excluding the host, unlinked applicants and viewers", () => {
+  const roster = extractRoomRoster({data:{data:{room:{
+    owner:{id:"101",display_id:"host"},
+    socialInteraction:{multiLive:{multiGuestLinkmicInfo:{
+      linkedUsers:[{user:{id:"101"}},{user:{id:"202",nickname:"Guest"}}],
+      appliedUsers:[{userId:"777"}]
+    }}},
+    topViewers:[{userId:"999"}]
+  },group_live_session:{group_live_members:[{user_id:"202"},{user_info:{id:"303",nickname:"Third"}}]}}}});
+  assert.deepEqual(roster.guests.map(u=>[u.userId,u.name]),[["202","Guest"],["303","Third"]]);
+});
+
+test("recognizes connector entry lists, cohost changes and direct user IDs", () => {
+  const guests = extractLinkEventRoster({
+    enterContent:{linkedUsers:[{user:{id:"1"}},{user:{id:"2",nickname:"Second"}}]},
+    cohostListChangeContent:{users:[{userId:"3",nickName:"Third"}]},
+    linkedUsers:[{id:"4",nickname:"Fourth"}],
+    waitingListChangeContent:{users:[{userId:"9"}]}
+  },"1");
+  assert.deepEqual(guests.map(u=>u.name),["Second","Third","Fourth"]);
+});
+
+test("ID-only updates never round unsafe IDs into another account or erase richer names",()=>{
+  const guests=extractRoomRoster({data:{multi_guest_linkmic_info:{linked_users:[
+    {user_id:7717232272365716486,user_info:{id_str:"7717232272365716486",nickname:"Original"}},
+    {user_id_str:"7717232272365716486"},{user_id:7717232272365716486},{id:"0"}
+  ]}}});
+  assert.deepEqual(guests.guests.map(g=>[g.userId,g.name]),[["7717232272365716486","Original"]]);
+});

@@ -3,9 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' http://127.0.0.1:17342; style-src 'self' 'unsafe-inline'; script-src 'self'">
   <title>TikTok LIVE Scorekeeper</title>
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="boards.css">
+  <link rel="stylesheet" href="studio.css">
 </head>
 <body>
   <header class="titlebar">
@@ -25,12 +27,13 @@
       <input id="username" aria-label="Host username" autocomplete="off" placeholder="@creator">
       <button id="connect" class="button success">Connect</button>
       <div class="menu-anchor">
-        <button id="tools-menu-button" class="button ghost icon-button menu-button" aria-haspopup="true" aria-expanded="false" aria-controls="tools-menu" title="Session tools: guests, overlay URL, settings, export" aria-label="Session tools"><svg class="toolbar-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v2m0 13v2m8.5-8.5h-2m-13 0h-2m14.5-6.5-1.4 1.4M7.4 16.6 6 18m12 0-1.4-1.4M7.4 7.4 6 6m6 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z"/></svg></button>
+        <button id="tools-menu-button" class="button ghost icon-button menu-button" aria-haspopup="true" aria-expanded="false" aria-controls="tools-menu" title="Session tools: reports, guests, overlay URL, settings, export" aria-label="Session tools"><svg class="toolbar-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v2m0 13v2m8.5-8.5h-2m-13 0h-2m14.5-6.5-1.4 1.4M7.4 16.6 6 18m12 0-1.4-1.4M7.4 7.4 6 6m6 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z"/></svg></button>
         <div id="tools-menu" class="popover" role="menu" aria-labelledby="tools-menu-button" hidden>
           <p class="popover-heading">Session tools</p>
           <button class="menu-item" role="menuitem" id="discover-guests"><span>Refresh guests</span><kbd>Ctrl G</kbd></button>
           <button class="menu-item" role="menuitem" id="copy-overlay"><span>Copy OBS overlay URL</span><kbd>Ctrl Shift O</kbd></button>
           <span class="popover-sep"></span>
+          <button class="menu-item" role="menuitem" id="open-reports"><span>Reports</span><kbd>Ctrl R</kbd></button>
           <button class="menu-item" role="menuitem" id="settings"><span>Settings</span><kbd>Ctrl ,</kbd></button>
           <span class="popover-sep"></span>
           <button class="menu-item" role="menuitem" id="export"><span>Export CSV</span><kbd>Ctrl E</kbd></button>
@@ -41,7 +44,17 @@
 
   <div id="connection-alert" class="connection-alert" role="alert" hidden></div>
 
-  <main>
+  <nav id="studio-nav" aria-label="Workspace">
+    <button data-page="home">Home</button>
+    <button data-page="team">Team settings</button>
+    <button data-page="ledger" aria-current="page">Live scoreboard</button>
+    <button data-page="reports">Data report</button>
+    <button data-page="extras">Extras</button>
+    <span id="studio-status"></span>
+  </nav>
+  <main id="studio-page" hidden></main>
+  <datalist id="studio-gifts"></datalist>
+  <main id="live-page">
     <section class="panel scoreboard-panel">
       <div class="section-heading">
         <h2 class="white-title">Scoreboard</h2>
@@ -83,6 +96,72 @@
         </table>
       </div>
     </section>
+  </main>
+
+  <main id="reports-page" class="reports-page" hidden>
+    <div class="reports-page-heading">
+      <div><p class="eyebrow">ANALYTICS</p><h2>Reports</h2><p>Explore completed gifts across shows and calendar days.</p></div>
+      <button id="reports-close" class="button ghost" type="button">← Live scoreboard</button>
+    </div>
+    <div class="reports-page-content">
+      <section class="panel reports-toolbar" aria-label="Report date range">
+        <div class="reports-presets" role="group" aria-label="Date range presets">
+          <button class="chip" type="button" data-report-days="7">7 days</button>
+          <button class="chip" type="button" data-report-days="30" aria-pressed="true">30 days</button>
+          <button class="chip" type="button" data-report-days="90">90 days</button>
+        </div>
+        <div class="reports-date-actions">
+          <label>From <input id="report-from" type="date"></label>
+          <label>To <input id="report-to" type="date"></label>
+          <button id="report-apply" class="button success" type="button">Apply</button>
+        </div>
+        <p id="report-timezone" class="settings-help"></p>
+        <p id="report-error" class="reports-error" role="alert" hidden></p>
+      </section>
+
+      <div id="report-metrics" class="report-metrics" aria-label="Report summary"></div>
+
+      <div class="report-dashboard-grid">
+        <section class="panel report-chart-panel report-trend-panel">
+          <div class="section-heading"><div><p class="eyebrow">OVER TIME</p><h3>Daily trend</h3></div><div id="report-trend-metrics" class="filters" role="group" aria-label="Trend metric"><button class="chip" type="button" data-trend-metric="points" aria-pressed="true">Points</button><button class="chip" type="button" data-trend-metric="coins">Coins</button><button class="chip" type="button" data-trend-metric="gifts">Gifts</button></div></div>
+          <div id="report-trend" class="report-chart"></div>
+          <p class="report-chart-note">Select a day on the graph for its detailed report.</p>
+        </section>
+        <section class="panel report-chart-panel report-hour-panel">
+          <div class="section-heading"><div><p class="eyebrow">WHEN GIFTS ARRIVE</p><h3>Activity by hour</h3></div></div>
+          <div id="report-hours" class="report-chart"></div>
+        </section>
+        <section class="panel report-chart-panel">
+          <div class="section-heading"><div><p class="eyebrow">CREDITED TO</p><h3>Guest rankings</h3></div></div>
+          <div id="report-guests" class="report-ranking"></div>
+        </section>
+        <section class="panel report-chart-panel">
+          <div class="section-heading"><div><p class="eyebrow">GIFT MIX</p><h3>Top gifts</h3></div></div>
+          <div id="report-gift-mix" class="report-gift-mix"></div>
+        </section>
+        <section class="panel report-chart-panel">
+          <div class="section-heading"><div><p class="eyebrow">VIEWERS</p><h3>Top gifters</h3></div></div>
+          <div id="report-gifters" class="report-ranking"></div>
+        </section>
+        <section class="panel report-chart-panel">
+          <div class="section-heading"><div><p class="eyebrow">SESSIONS</p><h3>Shows in range</h3></div></div>
+          <div id="report-shows" class="report-history"></div>
+        </section>
+      </div>
+
+      <div class="report-details-grid">
+        <section class="panel report-detail-panel">
+          <div class="section-heading"><div><p class="eyebrow">DAY BREAKDOWN</p><h3 id="report-day-title">Selected day</h3></div><button id="report-day-export" class="button ghost" type="button">Export CSV</button></div>
+          <div id="daily-metrics" class="report-detail-metrics"></div>
+          <p id="report-quality" class="settings-help"></p>
+          <div class="reports-columns"><div><h4>Shows</h4><div id="daily-shows" class="report-list"></div></div><div><h4>Guests</h4><div id="daily-guests" class="report-list"></div></div><div><h4>Gifts</h4><div id="daily-gifts" class="report-list"></div></div></div>
+        </section>
+        <section id="show-report-section" class="panel report-detail-panel" hidden>
+          <div class="section-heading"><div><p class="eyebrow">SHOW BREAKDOWN</p><h3 id="show-report-title">Show report</h3></div><button id="show-report-export" class="button ghost" type="button">Export gifts CSV</button></div>
+          <p id="show-report-meta" class="settings-help"></p><div id="show-report-stats" class="report-detail-metrics"></div><div class="reports-columns"><div><h4>Guest scores</h4><div id="show-report-scores" class="report-list"></div></div><div><h4>Top gifts</h4><div id="show-report-gifts" class="report-list"></div></div></div>
+        </section>
+      </div>
+    </div>
   </main>
 
   <footer class="statusbar">
@@ -163,5 +242,7 @@
   </dialog>
   <script src="gift-catalog.js"></script>
   <script src="renderer.js"></script>
+  <script src="reporting-ui.js"></script>
+  <script type="module" src="studio-ui.js"></script>
 </body>
 </html>

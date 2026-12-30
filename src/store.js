@@ -1,6 +1,9 @@
+import { usefulName } from "./guests.js";
+import { captureGift, createStudio } from "./studio.js";
 import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { calculateScores, csvForShow, extractRecipient, inferParticipantId } from "./gifts.js";
+import { ReportStore } from "./report-store.js";
 
 const STREAK_WINDOW_MS = 30_000;
 
@@ -40,10 +43,12 @@ export class ShowStore {
     this.routingRules = {};
     this.giftNames = [];
     this.writeQueue = Promise.resolve();
+    this.reports = null;
   }
 
   async initialize() {
     await mkdir(this.dataDirectory, { recursive: true });
+    this.reports = new ReportStore(this.dataDirectory);
     try {
       this.routingRules = JSON.parse(await readFile(this.routingPath, "utf8"));
     } catch (error) {
@@ -105,12 +110,15 @@ export class ShowStore {
       this.show = this.createShow({ title: "Untitled show", hostUsername: "" });
       await this.persist();
     }
+    this.show.studio ??= createStudio();
     let seeded = false;
     for (const event of this.show?.gifts || []) {
       if (this.rememberGiftName(event.gift?.name)) seeded = true;
     }
     if (seeded) await this.persistGiftNames();
     await this.applyRoutingRules();
+    // Import the current show into SQLite when upgrading an existing installation.
+    await this.persist();
     return this.snapshot();
   }
 
@@ -123,6 +131,7 @@ export class ShowStore {
       createdAt: new Date().toISOString(),
       streamSessionId: "",
       segments: [],
+      studio: createStudio(this.show?.studio),
       activeDancerId: null,
       scoreEpoch: 0,
       participants: cleanHost ? [{
@@ -252,7 +261,7 @@ export class ShowStore {
   routeEvents(events) {
     let routed = 0;
     for (const event of events) {
-      if (event.assignmentMethod === "manual") continue;
+      if (["manual","studio"].includes(event.assignmentMethod)) continue;
       const rule = this.routingRules[String(event.gift?.name || "").toLowerCase()];
       if (!rule) continue;
       const participant = this.resolveRuleGuest(rule.guest);
@@ -362,7 +371,9 @@ export class ShowStore {
         this.show.participants.push(participant);
         added++;
       } else {
-        if (input.name) participant.name = String(input.name);
+        if (usefulName(input) || !participant.name || /^TikTok guest /.test(participant.name)) {
+          participant.name = String(input.name || handle || participant.name);
+        }
         if (handle) participant.handle = handle;
         if (userId) participant.tiktokUserId = userId;
         if (input.linkMicId) participant.linkMicId = String(input.linkMicId);
@@ -415,8 +426,9 @@ export class ShowStore {
       ? this.show.gifts.findIndex(event => !event.scoreable && isNearbyStreak(event, normalized))
       : -1;
     const existingIndex = duplicateIndex >= 0 ? duplicateIndex : pendingStreakIndex;
+    const existing = this.show.gifts[existingIndex];
     if (existingIndex >= 0) {
-      const existing = this.show.gifts[existingIndex];
+      if (existing.scoreable && !normalized.scoreable) return this.snapshot();
       normalized.id = existing.id;
       normalized.scoreEpoch = existing.scoreEpoch ?? 0;
       if (existing.assignmentMethod === "manual" || (!normalized.participantId && existing.assignmentMethod === "active-dancer")) {
@@ -441,6 +453,7 @@ export class ShowStore {
         normalized.assignmentMethod = "active-dancer";
       }
     }
+    captureGift(this.show, normalized, existing);
     this.show.gifts.unshift(normalized);
     const learnedGiftName = this.rememberGiftName(normalized.gift?.name);
     const ledgerPath = path.join(this.dataDirectory, `${this.show.id}.jsonl`);
@@ -509,12 +522,63 @@ export class ShowStore {
     return csvForShow(this.show);
   }
 
+  reportIndex(date) {
+    return { daily: this.reports.daily(date), shows: this.reports.listShows() };
+  }
+
+  reportDaily(date) {
+    return this.reports.daily(date);
+  }
+
+  reportRange(from, to) {
+    return this.reports.range(from, to);
+  }
+
+  reportShow(showId) {
+    const show = this.reports.showDetail(showId);
+    if (!show) throw new Error("Show not found.");
+    const completed = show.gifts.filter(event => event.scoreable);
+    const types = new Map();
+    for (const event of completed) {
+      const name = event.gift?.name || "Unknown gift";
+      const row = types.get(name) || { name, gifts: 0, coins: 0 };
+      row.gifts += Number(event.gift?.repeatCount) || 1;
+      row.coins += Number(event.gift?.totalValue) || 0;
+      types.set(name, row);
+    }
+    return {
+      id: show.id, title: show.title, hostUsername: show.hostUsername,
+      createdAt: show.createdAt, streamSessionId: show.streamSessionId,
+      segments: show.segments || [], scores: calculateScores(show),
+      eventCount: completed.length,
+      firstGiftAt: completed.at(-1)?.receivedAt || null,
+      lastGiftAt: completed[0]?.receivedAt || null,
+      topGifts: [...types.values()].sort((a, b) => b.coins - a.coins || b.gifts - a.gifts).slice(0, 10)
+    };
+  }
+
+  reportCsv(showId) {
+    const show = this.reports.showDetail(showId);
+    if (!show) throw new Error("Show not found.");
+    return { title: show.title, csv: csvForShow(show) };
+  }
+
+  reportDailyCsv(date) {
+    const report = this.reports.daily(date);
+    const quote = value => `"${String(value ?? "").replaceAll('"', '""')}"`;
+    const header = ["date", "time_zone", "show_id", "show_title", "host_username", "points", "coins_recorded", "gifts", "gift_events"];
+    const rows = report.shows.map(show => [date, report.timeZone, show.id, show.title,
+      show.hostUsername, show.points, show.coins, show.gifts, show.events]);
+    return [header, ...rows].map(row => row.map(quote).join(",")).join("\r\n");
+  }
+
   async persist() {
     this.writeQueue = this.writeQueue.then(() => this.persistNow());
     await this.writeQueue;
   }
 
   async persistNow() {
+    this.reports.save(this.show);
     const temporaryPath = `${this.statePath}.tmp`;
     await writeFile(temporaryPath, JSON.stringify(this.show, null, 2), "utf8");
     await rename(temporaryPath, this.statePath);
